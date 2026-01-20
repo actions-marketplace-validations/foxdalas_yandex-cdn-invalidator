@@ -63,7 +63,10 @@ async function run() {
     core.info('');
 
     // Get and validate inputs
-    const resourceId = core.getInput('resource-id', { required: true });
+    let resourceId = core.getInput('resource-id');
+    const resourceCname = core.getInput('resource-cname');
+    const folderId = core.getInput('folder-id');
+    const skipNotFound = core.getInput('skip-not-found') === 'true';
     const pathsInput = core.getInput('paths');
     const serviceAccountKeyJson = core.getInput('service-account-key');
     const iamToken = core.getInput('iam-token');
@@ -71,8 +74,26 @@ async function run() {
     const timeoutInput = core.getInput('timeout');
     const endpoint = core.getInput('endpoint');
 
-    // Validate resource ID
-    validateResourceId(resourceId);
+    if (!resourceId && !resourceCname) {
+      throw new Error('Either resource-id or resource-cname must be provided');
+    }
+
+    if (resourceId && resourceCname) {
+      throw new Error(
+        'Only one of resource-id or resource-cname must be provided'
+      );
+    }
+
+    if (resourceId) {
+      // Validate resource ID
+      validateResourceId(resourceId);
+    }
+
+    if (resourceCname && !folderId) {
+      throw new Error(
+        'folder-id must be provided when resource-cname is provided'
+      );
+    }
 
     // Parse timeout
     const timeout = parseInt(timeoutInput, 10);
@@ -88,6 +109,8 @@ async function run() {
     // Log configuration (without sensitive data)
     core.info('Configuration:');
     core.info(`  Resource ID: ${resourceId}`);
+    core.info(`  Resource CNAME: ${resourceCname}`);
+    core.info(`  Skip not found: ${skipNotFound}`);
     core.info(
       `  Paths: ${paths.length > 0 ? JSON.stringify(paths) : 'ALL (full purge)'}`
     );
@@ -110,42 +133,26 @@ async function run() {
     // Create CDN client
     const client = new YandexCDNClient(token, endpoint);
 
-    // Initiate cache purge
-    core.startGroup('Cache Purge');
-    core.info('Initiating cache purge...');
-    const operation = await client.purgeCache(resourceId, paths);
+    if (resourceCname) {
+      const resource = await client.getResourceByCname(resourceCname, folderId);
 
-    const operationId = operation.id;
-    core.info(`✓ Cache purge initiated`);
-    core.info(`  Operation ID: ${operationId}`);
-    core.setOutput('operation-id', operationId);
-    core.endGroup();
-    core.info('');
+      if (!resource) {
+        if (skipNotFound) {
+          core.warning('Resource not found, skipping...');
+          return;
+        }
 
-    // Wait for completion if requested
-    if (wait) {
-      core.startGroup('Waiting for Completion');
-      const finalOperation = await client.waitForOperation(
-        operationId,
-        timeout
-      );
-      core.setOutput('status', 'DONE');
-      core.info('✓ Cache purge completed successfully!');
-
-      // Log completion details if available
-      if (finalOperation.metadata) {
-        core.debug(
-          `Operation metadata: ${JSON.stringify(finalOperation.metadata)}`
-        );
+        throw new Error(`Resource not found: ${resourceCname}`);
       }
-      core.endGroup();
-    } else {
-      core.setOutput('status', 'IN_PROGRESS');
-      core.info('Cache purge initiated (not waiting for completion)');
-      core.info(
-        `You can track the operation status using operation ID: ${operationId}`
-      );
+
+      resourceId = resource.id;
     }
+
+    // Initiate cache purge
+    await client.purgeCache(resourceId, paths, {
+      wait,
+      timeoutSeconds: timeout,
+    });
 
     core.info('');
     core.info('=== Yandex CDN Invalidator Completed Successfully ===');
